@@ -1,78 +1,100 @@
-# Deploying Django with Gunicorn, Nginx and MySQl on Ubuntu 18.04
+# Deploying Django with Gunicorn, Nginx and MySQL on Ubuntu 24.04
+
+Also works on Ubuntu 22.04. Replace `<user>`, `<domain>` and other `<placeholders>` with your own values.
 
 ## Install Prerequisites
 
-1. Update ubuntu software repository
-2. Install 
-   1. nginx - Serve our website 
-   2. mysql-server and libmysqlclient-dev - For database
-   3. Python 3
-   4. ufw - Firewall for our system
-   5. virtualenv - Virtual environment for our python application
-```bash
-$ sudo apt-get update
-$ sudo apt-get install nginx mysql-server python3-pip python3-dev libmysqlclient-dev ufw virtualenv
-```
-
-## Installing python libraries
-
-1. Create a directory to hold all django apps (Eg. django)
-2. Create a virtual environment
-3. Install django
-4. Install mysql client for python
-5. Install gunicorn to interact with our python code
+1. Update the package index
+2. Install
+   1. nginx - serves the website and static files
+   2. mysql-server - database
+   3. python3-dev, curl - Python headers (needed to build `mysqlclient`) and curl (to install uv)
+   4. build-essential, pkg-config, libmysqlclient-dev - needed to build the `mysqlclient` driver
+   5. supervisor - keeps Gunicorn running and restarts it if it crashes
+   6. ufw - firewall
 
 ```bash
-$ mkdir django
-$ cd django
-$ virtualenv venv
-$ source venv/bin/activate
-$ pip install mysqlclient django gunicorn
+sudo apt update
+sudo apt install nginx mysql-server python3-dev curl \
+    build-essential pkg-config libmysqlclient-dev supervisor ufw
 ```
-
-Also install any other dependencies needed
 
 ## Setting up the firewall
 
-We'll disable access to the server on all ports except 8800 for now. Later on we'll remove this give access to all ports that nginx needs
+Allow SSH **before** enabling the firewall, otherwise you will lock yourself out of the server.
 
 ```bash
-$ sudo ufw default deny
-$ sudo ufw enable
-$ sudo ufw allow 8800
+sudo ufw allow OpenSSH
+sudo ufw allow 'Nginx Full'
+sudo ufw enable
+sudo ufw status
 ```
 
-## Setting up database
+`Nginx Full` opens ports 80 (HTTP) and 443 (HTTPS).
 
-1. Install mysql and give root password
-2. Create database for the application
-3. Create a user for the application and give all access to the database
-   
-``` bash
-$ sudo mysql_secure_installation
+## Setting up the database
+
+1. Secure the MySQL installation
+2. Create a database for the application
+3. Create a user for the application with access to that database only
+
+```bash
+sudo mysql_secure_installation
 ```
 
-Give password for root user
+Then open the MySQL shell. On Ubuntu, `sudo mysql` logs in as root through the system socket, so no root password is needed:
 
-``` bash
-$ sudo mysql -u root -p
-$ CREATE DATABASE <app database name> CHARACTER SET 'utf8';
-$ CREATE USER <app username>
-$ GRANT ALL ON <app database name>.* TO '<app username>'@'localhost' IDENTIFIED BY '<app user password>';
-$ quit
+```bash
+sudo mysql
 ```
 
-
-## Setting up the django project
-
-In the same folder (Eg. django) where the virtual environment is present, make a django project or move the existing project here.
-
-
-#### Current Folder structure
+```sql
+CREATE DATABASE <app_database> CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE USER '<app_user>'@'localhost' IDENTIFIED BY '<strong password>';
+GRANT ALL PRIVILEGES ON <app_database>.* TO '<app_user>'@'localhost';
+FLUSH PRIVILEGES;
+EXIT;
 ```
-\home\<user>\django\
+
+MySQL 8 no longer allows `GRANT ... IDENTIFIED BY`, so the user must be created first with `CREATE USER`.
+
+## Installing Python libraries
+
+This guide uses [uv](https://docs.astral.sh/uv/), a fast replacement for `pip` and `venv`.
+
+1. Install uv (as your normal user, not root)
+2. Create a directory to hold the Django app (e.g. `django`)
+3. Create a virtual environment
+4. Install Django, the MySQL driver and Gunicorn
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+source ~/.local/bin/env        # or open a new shell, so `uv` is on your PATH
+uv --version
+
+mkdir ~/django
+cd ~/django
+uv venv .venv
+source .venv/bin/activate
+uv pip install django mysqlclient gunicorn
+```
+
+You can read the installer at `https://astral.sh/uv/install.sh` before you run it.
+
+uv installs into `~/.local/bin`, so it is installed per user. If you deploy as a different user, install uv for that user. `uv venv` uses the system Python 3. To pin another version, run `uv venv --python 3.12 .venv`, and uv downloads it if it is missing.
+
+Also install any other dependencies your project needs. Record them with `uv pip freeze > requirements.txt`. On a fresh server, restore them with `uv pip install -r requirements.txt`.
+
+## Setting up the Django project
+
+In the same folder (e.g. `django`) as the `.venv` folder, create a Django project or move your existing project here.
+
+#### Current folder structure
+
+```
+/home/<user>/django/
 |
-|--- venv
+|--- .venv
 |
 |--- django_project
     |
@@ -85,195 +107,272 @@ In the same folder (Eg. django) where the virtual environment is present, make a
         |--- wsgi.py
 ```
 
-1. Modify the `settings.py` file to use the newly created database.
+### 1. Keep secrets out of `settings.py`
 
-``` python
-DEBUG = False
+Never commit the secret key or database password. Read them from environment variables instead.
 
-ALLOWED_HOSTS = ['127.0.0.1', 'domain.name', 'ip-address']
+```python
+import os
+
+SECRET_KEY = os.environ["DJANGO_SECRET_KEY"]
+
+DEBUG = os.environ.get("DJANGO_DEBUG", "0") == "1"
+
+ALLOWED_HOSTS = os.environ.get("DJANGO_ALLOWED_HOSTS", "").split(",")
+
+# Needed for POST requests (forms, admin login) over HTTPS
+CSRF_TRUSTED_ORIGINS = ["https://<domain>"]
 
 ...
 
 DATABASES = {
-    'default': {
-         'ENGINE': 'django.db.backends.mysql',
-         'OPTIONS': {
-             'sql_mode': 'traditional',
-         },
-         'NAME': '<app database name>',
-         'USER': '<app username>',
-         'PASSWORD': '<app user password>',
-         'HOST': 'localhost',
-         'PORT': '3306', 
-     }
+    "default": {
+        "ENGINE": "django.db.backends.mysql",
+        "OPTIONS": {
+            "charset": "utf8mb4",
+            "sql_mode": "STRICT_TRANS_TABLES",
+        },
+        "NAME": os.environ["DB_NAME"],
+        "USER": os.environ["DB_USER"],
+        "PASSWORD": os.environ["DB_PASSWORD"],
+        "HOST": "localhost",
+        "PORT": "3306",
+    }
 }
 
 ...
 
-STATIC_URL = '/static/'
-STATIC_ROOT=os.path.join(BASE_DIR, 'static/')
+STATIC_URL = "/static/"
+STATIC_ROOT = "/var/www/django_project/static/"
 
-MEDIA_URL='/media/'
-MEDIA_ROOT=os.path.join(BASE_DIR, 'media/')
-
-```
-Add appropriate ip address or domain name to allowed hosts.
-
-2. Make database migrations
-
-``` bash
-(venv) $ python manage.py makemigrations
-(venv) $ python manage.py migrate
-(venv) $ python manage.py collectstatic
+MEDIA_URL = "/media/"
+MEDIA_ROOT = "/var/www/django_project/media/"
 ```
 
-These commands create all required tables in the new database created and also collects all static files to a static folder under django_project directory.
+Static and media files live under `/var/www/` instead of your home directory. On Ubuntu 24.04 home directories are not readable by other users, so Nginx (`www-data`) could not serve files from there.
 
-3. Run the development server to check whether everything is working fine.
+### 2. Create the environment file
+
+```bash
+sudo mkdir -p /var/www/django_project/static /var/www/django_project/media
+sudo chown -R <user>:www-data /var/www/django_project
+
+sudo nano /etc/django_project.env
 ```
-(venv) $ python manage.py runserver
+
 ```
+DJANGO_SECRET_KEY='<long random string>'
+DJANGO_ALLOWED_HOSTS='<domain>,www.<domain>,<server ip>'
+DJANGO_DEBUG=0
+DB_NAME=<app_database>
+DB_USER=<app_user>
+DB_PASSWORD='<strong password>'
+```
+
+This file is read by the shell (`source`), so keep values in single quotes. Otherwise characters like `$`, `&` or spaces in a password break it.
+
+Generate a secret key with:
+
+```bash
+python3 -c "import secrets; print(secrets.token_urlsafe(50))"
+```
+
+Lock the file down. Only root and your user can read it:
+
+```bash
+sudo chown root:<user> /etc/django_project.env
+sudo chmod 640 /etc/django_project.env
+```
+
+### 3. Run migrations
+
+Load the environment variables into your shell, then migrate:
+
+```bash
+cd ~/django/django_project
+source ../.venv/bin/activate
+set -a; source /etc/django_project.env; set +a
+
+python manage.py migrate
+python manage.py collectstatic
+python manage.py createsuperuser
+python manage.py check --deploy
+```
+
+`migrate` creates all required tables in the new database. `collectstatic` copies static files to `STATIC_ROOT`. If you changed your models, run `makemigrations` on your development machine and commit the migration files. Do not generate them on the server.
+
+`check --deploy` lists insecure production settings, so fix anything it reports.
 
 ## Setting up Gunicorn
 
-1. Test gunicorn with django by running the following command inside the django project folder
+1. Test Gunicorn with Django from inside the project folder (the one with `manage.py`):
 
+```bash
+gunicorn --bind 127.0.0.1:8000 django_project.wsgi:application
 ```
-(venv) $ gunicorn --bind 0.0.0.0:8800 django_project.wsgi:application
-```
-Now if you visit 0.0.0.0:8800/admin you'll see that there is no css or js files. Thats because we are not yet serving static files.
-Kill gunicorn and exit the virtual environment.
 
-2. Lets daemonise the gunicorn
+From a second terminal on the server, run `curl -I http://127.0.0.1:8000/admin/login/`. A `200` response means the app works. It will have no CSS or JS yet, because Nginx is not serving static files. Stop Gunicorn with `Ctrl+C` and leave the virtual environment with `deactivate`.
 
-    1. Open a new gunicorn.service file
-        ```bash
-        sudo gedit /etc/systemd/system/gunicorn.service
-        ```
-    2. Copy the following lines with appropriate modifications
-        ```
-        [Unit]
-        Description=gunicorn service
-        After=network.target
-        
-        [Service]
-        User=<user>
-        Group=www-data
-        WorkingDirectory=/home/<user>/django/django_project/
-        ExecStart=/home/<user>/django/venv/bin/gunicorn --access-logfile - --workers 3 --bind unix:/home/<user>/django/django_project/django_project.sock django_project.wsgi:application
-        
-        [Install]
-        WantedBy=multi-user.target
-        ```
+2. Run Gunicorn under Supervisor
 
-    3. Enable the daemon
+   1. Create the Supervisor program file
 
-        ```bash
-        $ sudo systemctl enable gunicorn.service
-        $ sudo systemctl start gunicorn.service
-        $ sudo systemctl status gunicorn.service
-        ```
+      ```bash
+      sudo nano /etc/supervisor/conf.d/gunicorn.conf
+      ```
 
-    4. If something went wrong, do
+   2. Paste the following, with your values:
 
-        ```
-        $ journalctl -u gunicorn
-        ```
+      ```ini
+      [program:gunicorn]
+      user=<user>
+      directory=/home/<user>/django/django_project
+      command=/bin/bash -c 'set -a; source /etc/django_project.env; set +a; exec /home/<user>/django/.venv/bin/gunicorn --access-logfile - --workers 3 --bind unix:/var/www/django_project/gunicorn.sock django_project.wsgi:application'
+      autostart=true
+      autorestart=true
+      stopasgroup=true
+      stdout_logfile=/var/log/supervisor/gunicorn.out.log
+      stderr_logfile=/var/log/supervisor/gunicorn.err.log
+      ```
 
-        If journalctl isnt found, ```sudo apt install journalctl```
+      Supervisor has no `EnvironmentFile` option, so the `bash -c` wrapper loads `/etc/django_project.env` and then `exec`s Gunicorn. `exec` makes Gunicorn the main process, so Supervisor can stop and restart it properly. The socket lives in `/var/www/django_project/`, which Nginx can reach. A common rule of thumb for the worker count is `2 * CPU cores + 1`.
 
-    5. If you do any changes to your django application, reload the gunicorn server by
-        ```
-        $ sudo systemctl daemon-reload
-        $ sudo systemctl restart gunicorn
-        ```
+   3. Load the configuration and start Gunicorn
 
-Thats all for gunicorn
+      ```bash
+      sudo supervisorctl reread
+      sudo supervisorctl update
+      sudo supervisorctl status gunicorn
+      ```
+
+      The status should read `RUNNING`. Supervisor itself starts on boot (`sudo systemctl enable --now supervisor` if it does not).
+
+   4. If something went wrong, read the logs:
+
+      ```bash
+      sudo tail -n 50 /var/log/supervisor/gunicorn.err.log
+      ```
+
+   5. After changing your Django code, restart Gunicorn:
+
+      ```bash
+      sudo supervisorctl restart gunicorn
+      ```
+
+      After editing `gunicorn.conf`, run `sudo supervisorctl reread && sudo supervisorctl update` instead.
+
+That's all for Gunicorn.
 
 ## Setting up Nginx
 
-1. Create a new configuration file for nginx
+1. Create a new configuration file
 
-```
-$ sudo gedit /etc/nginx/sites-available/django_project
+```bash
+sudo nano /etc/nginx/sites-available/django_project
 ```
 
-2. Copy following lines with appropriate modifications
+2. Paste the following, with your values:
 
-```
+```nginx
 server {
-       listen 80;    
-       server_name 127.0.0.1;
-       location = /favicon.ico {access_log off;log_not_found off;} 
-    
-        location /static/ {
-            alias /home/<user>/django/django_project/static/;    
-        }
+    listen 80;
+    server_name <domain> www.<domain>;
 
-        location /media/ {
-            alias /home/<user>/django/django_project/media/;
-        }
-    
-        location / {
-            include proxy_params;
-            proxy_pass http://unix:/home/<user>/django/django_project/django_project.sock;
-        }
-     }
+    location = /favicon.ico { access_log off; log_not_found off; }
+
+    location /static/ {
+        alias /var/www/django_project/static/;
+    }
+
+    location /media/ {
+        alias /var/www/django_project/media/;
+    }
+
+    location / {
+        include proxy_params;
+        proxy_pass http://unix:/var/www/django_project/gunicorn.sock;
+    }
+}
 ```
 
-`listen 80` tell nginx which port to listen to. 
-`server_name 127.0.0.1` tells that we are using 127.0.0.1 as the address to access our website. This can be set to the ip address of the machine.
+`listen 80` tells Nginx which port to listen on.
+`server_name` is the domain name for the site. If you have no domain yet, use the server's IP address.
 
-3. Link the configuration so that nginx can recognise
-```
-$ sudo ln -s /etc/nginx/sites-available/django_project /etc/nginx/sites-enabled
-```
+3. Enable the site
 
-4. Check whether everything is fine
-```
-$ sudo nginx -t
-```
-If it returns without any errors, then everything is fine. If not go through the configuration once more and debug.
-
-5. Once everything is done, restart nginx
-```
-$ sudo systemctl restart nginx
+```bash
+sudo ln -s /etc/nginx/sites-available/django_project /etc/nginx/sites-enabled/
 ```
 
-6. Now that all setup is done, lets delete the testing firewall rule we had put for 8800 and allow all ports necessary for nginx
+4. Check the configuration
+
+```bash
+sudo nginx -t
+```
+
+If it reports no errors, everything is fine. If not, go through the configuration again and fix it.
+
+5. Reload Nginx
+
+```bash
+sudo systemctl reload nginx
+```
+
+You should now be able to open `http://<domain>` and see your site, with CSS and JS.
+
+## Enabling HTTPS
+
+Point your domain's DNS A record at the server first, then use Let's Encrypt:
+
+```bash
+sudo apt install certbot python3-certbot-nginx
+sudo certbot --nginx -d <domain> -d www.<domain>
+```
+
+Certbot edits the Nginx configuration to serve HTTPS and redirect HTTP to it. Renewal is automatic. Test it with:
+
+```bash
+sudo certbot renew --dry-run
+```
+
+Once HTTPS works, add these to `settings.py` so cookies are only sent over HTTPS:
+
+```python
+SESSION_COOKIE_SECURE = True
+CSRF_COOKIE_SECURE = True
+SECURE_SSL_REDIRECT = True
+```
+
+If Nginx terminates TLS and proxies to Gunicorn, also add `SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")` and set `proxy_set_header X-Forwarded-Proto $scheme;` in the `location /` block. Otherwise `SECURE_SSL_REDIRECT` causes a redirect loop.
+
+#### Final folder structure
 
 ```
-$ sudo ufw delete allow 8800
-$ sudo ufw allow 'Nginx Full'
-```
-
-
-And thats it! If everything worked fine, you should be able to access your django application on 127.0.0.1 or any other ip address you gave on nginx configuration
-
-
-#### Final Folder structure
-
-```
-\home\<user>\django\
+/home/<user>/django/
 |
-|--- venv
+|--- .venv
 |
 |--- django_project
     |
     |--- manage.py
     |--- django_project
-    |    |
-    |    |--- __init__.py
-    |    |--- urls.py
-    |    |--- settings.py
-    |    |--- wsgi.py
-    |
-    |--- static
-    |
-    |--- media
-    |
-    |--- django_project.sock
+         |
+         |--- __init__.py
+         |--- urls.py
+         |--- settings.py
+         |--- wsgi.py
 
+/var/www/django_project/
+|
+|--- static
+|
+|--- media
+|
+|--- gunicorn.sock   (created by Gunicorn at runtime)
+
+/etc/django_project.env
+/etc/supervisor/conf.d/gunicorn.conf
+/etc/nginx/sites-available/django_project
 ```
 
 --------------------
